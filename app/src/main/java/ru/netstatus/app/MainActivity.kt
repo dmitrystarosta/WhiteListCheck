@@ -108,7 +108,14 @@ const val REPO_URL = "https://github.com/dmitrystarosta/WhiteListCheck"
 data class Probe(val name: String, val url: String)
 data class ProbeResult(val probe: Probe, val ok: Boolean, val ms: Long, val note: String, val checking: Boolean = false)
 
-enum class Verdict { NO_INTERNET, WHITELIST, NORMAL, VPN_OR_ABROAD, UNKNOWN }
+// THROTTLED добавлен ПОСЛЕДНИМ и дописывается в конец намеренно: вердикты
+// хранятся в prefs/журнале по .name (Verdict.valueOf), ordinal нигде не
+// сохраняется, поэтому порядок старых значений менять нельзя. THROTTLED —
+// это NORMAL по доступности (сайты отвечают), но с near-zero полосой вне
+// белого списка; выводится пост-слоем applySpeedSignal, см. ниже. Визуально
+// это сиблинг WHITELIST (та же иконка/цвет): троттлинг до нуля — та же
+// механика белого списка, только через полосу, а не через блок.
+enum class Verdict { NO_INTERNET, WHITELIST, NORMAL, VPN_OR_ABROAD, UNKNOWN, THROTTLED }
 
 // Откуда пришла проверка. label — короткое слово для второй строки «Истории»
 // и для колонки «источник» в CSV; экран и выгрузка берут его отсюда, чтобы
@@ -146,7 +153,17 @@ data class ScanState(
     // Время (мс), когда получен ЭТОТ результат. 0 = экран ещё ничего не показывал.
     // Нужен, чтобы при возврате в приложение отличить свежий внутренний результат
     // от более новой проверки, сделанной снаружи (виджет / фон).
-    val checkedAt: Long = 0L
+    val checkedAt: Long = 0L,
+    // Замер полосы (v0.6.2). Проводится только при base-вердикте NORMAL на
+    // мобильной сети. speedChecked=false — замера не было (не тот случай, Wi-Fi,
+    // тумблер выключен или нечего мерить). kbits = -1 — замер не удался/неинформативен.
+    // ref — эталонная проба (группа A, оператором не режется), test — тестовая
+    // (группа B, вне списка). Нужны для подписи «B ~0,1 против A ~140 Мбит/с».
+    val speedChecked: Boolean = false,
+    val speedRefKbits: Long = -1L,
+    val speedTestKbits: Long = -1L,
+    val speedRefName: String = "",
+    val speedTestName: String = ""
 )
 
 // ---------- Конфигурация проб ----------
@@ -410,6 +427,161 @@ object Scanner {
             else -> Verdict.UNKNOWN
         }
     }
+
+    // ---------- Замер реальной полосы (v0.6.2) ----------
+    //
+    // Повод: при «белом списке» оператор не блокирует сайты вне списка, а режет
+    // их скорость почти до нуля (~128 кбит/с). Лёгкий HEAD-запрос пролезает —
+    // verdict() выдаёт NORMAL, хотя интернет вне списка непригоден (замеры Антона:
+    // 0,04–0,12 Мбит/с вне списка против 138 Мбит/с на Яндексе). Reachability не
+    // отличает «работает» от «задушено до нуля» — нужен замер пропускной способности.
+    //
+    // Приватность: качаем payload с ТЕХ ЖЕ сайтов групп A/B, что и так пробятся;
+    // считаем локально; наружу ничего нового не уходит. Без серверов и GeoIP.
+
+    const val SPEED_BUDGET_MS = 3_000L            // сколько максимум качаем одну пробу
+    const val SPEED_CAP_BYTES = 512 * 1024        // и не больше стольки байт (кэп)
+    const val SPEED_MIN_SAMPLE_BYTES = 24 * 1024  // меньше на эталоне => замер неинформативен
+    const val SPEED_TEST_MAX_KBITS = 500L         // тест на/ниже этого — полоса near-zero
+    const val SPEED_REF_MIN_KBITS = 2_000L        // эталон выше этого — сеть явно здорова
+    const val SPEED_ASYMMETRY = 6L                // эталон должен быть >= 6x теста
+
+    // Результат замера одной пробы. kbits = -1 — замерить не удалось
+    // (ошибка сети или слишком мало байт); такой результат в решение не идёт.
+    data class SpeedSample(val name: String, val kbits: Long)
+
+    // Замер полосы одной пробы. КРИТИЧНО (тот же урок, что в check()):
+    // блокирующее чтение потока корутиной НЕ отменяется, поэтому идёт в
+    // НЕ-дочернем probeScope и ожидается через await() — иначе структурная
+    // конкурентность дождалась бы блокирующего ребёнка и потолок не сработал бы.
+    suspend fun measureThroughput(probe: Probe): SpeedSample {
+        val host = try { URL(probe.url).host } catch (e: Exception) { return SpeedSample(probe.name, -1L) }
+        val work = probeScope.async { rawMeasure("https://$host/") }
+        // Потолок = бюджет чтения + запас на connect(4с)/first-byte(4с)/DNS,
+        // чтобы медленная-но-рабочая линия не обрезалась раньше времени.
+        val kbits = withTimeoutOrNull(SPEED_BUDGET_MS + 9_000L) { work.await() } ?: -1L
+        return SpeedSample(probe.name, kbits)
+    }
+
+    // Сам замер: GET корня сайта, читаем поток не дольше SPEED_BUDGET_MS и не
+    // больше SPEED_CAP_BYTES, возвращаем кбит/с (bytes*8/ms == кбит/с). Время
+    // считаем от ПЕРВОГО байта: латентность connect/first-byte (её при белом
+    // списке тоже раздувает) из полосы исключаем — режут именно устойчивый поток.
+    private suspend fun rawMeasure(url: String): Long = withContext(Dispatchers.IO) {
+        var conn: HttpURLConnection? = null
+        try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000
+                readTimeout = 4000
+                requestMethod = "GET"
+                instanceFollowRedirects = true  // дойти до реального контента
+                // Range — вежливо ограничиваем объём; сервер вправе отдать 200 с
+                // полным телом — тогда просто читаем до кэпа и обрываем.
+                setRequestProperty("Range", "bytes=0-${SPEED_CAP_BYTES - 1}")
+                setRequestProperty("Cache-Control", "no-cache")
+                // identity — без gzip: меряем реальные байты по сети, а не
+                // распакованный объём (иначе полоса завышалась бы в разы).
+                setRequestProperty("Accept-Encoding", "identity")
+            }
+            conn.connect()
+            val input = conn.inputStream
+            val buf = ByteArray(16 * 1024)
+            var total = 0L
+            var started = 0L
+            val deadline = System.currentTimeMillis() + SPEED_BUDGET_MS
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                if (started == 0L) started = System.currentTimeMillis()
+                total += n
+                if (total >= SPEED_CAP_BYTES || System.currentTimeMillis() >= deadline) break
+            }
+            input.close()
+            when {
+                started == 0L -> -1L                      // ни байта не пришло
+                total < SPEED_MIN_SAMPLE_BYTES -> -1L     // мало данных => неинформативно
+                else -> {
+                    val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+                    total * 8L / elapsed                  // байты*8/мс == кбит/с
+                }
+            }
+        } catch (e: Exception) {
+            -1L
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    // Выбираем первую ДОСТУПНУЮ пробу каждой группы как цель замера (работает
+    // и с пользовательскими списками), меряем ПОСЛЕДОВАТЕЛЬНО: два параллельных
+    // потока на мобильной сети делили бы полосу и искажали измерение друг друга.
+    // Возвращаем (ref=группа A, test=группа B); нечего мерить => kbits=-1.
+    suspend fun measureSpeed(
+        aRes: List<ProbeResult>, bRes: List<ProbeResult>
+    ): Pair<SpeedSample, SpeedSample> {
+        val aProbe = aRes.firstOrNull { it.ok }?.probe
+        val bProbe = bRes.firstOrNull { it.ok }?.probe
+        if (aProbe == null || bProbe == null) return SpeedSample("", -1L) to SpeedSample("", -1L)
+        val ref = measureThroughput(aProbe)
+        var test = measureThroughput(bProbe)
+        // Внутрисканный best-of: если тест выглядит near-zero, подтверждаем
+        // повтором — единичное невезучее чтение не должно поднимать тревогу.
+        // Берём ЛУЧШИЙ из двух (консервативно: любой здоровый замер снимает флаг).
+        if (test.kbits in 0..SPEED_TEST_MAX_KBITS) {
+            val again = measureThroughput(bProbe)
+            if (again.kbits > test.kbits) test = again
+        }
+        return ref to test
+    }
+
+    // Пост-слой над reachability-вердиктом: поднимает NORMAL -> THROTTLED только
+    // при АСИММЕТРИИ «эталон быстрый, тест near-zero». Любой другой вердикт и любой
+    // неинформативный/симметричный замер оставляем как есть. verdict() не трогаем.
+    // Защита от ложных срабатываний (слабый сигнал/перегруженная сота): там
+    // медленны ОБЕ группы, отношение мало -> не флагуем; если эталон сам медленный
+    // (< REF_MIN) — замер неинформативен, тоже не флагуем.
+    fun applySpeedSignal(base: Verdict, ref: SpeedSample, test: SpeedSample): Verdict {
+        if (base != Verdict.NORMAL) return base
+        if (ref.kbits < 0 || test.kbits < 0) return base
+        if (ref.kbits < SPEED_REF_MIN_KBITS) return base
+        if (test.kbits > SPEED_TEST_MAX_KBITS) return base
+        if (test.kbits > 0 && ref.kbits / test.kbits < SPEED_ASYMMETRY) return base
+        return Verdict.THROTTLED
+    }
+}
+
+// ---------- Антифлап вердикта (гистерезис) ----------
+// Повод: на слабом мобильном сигнале (баг Андрея, TECNO) reachability-пробы
+// отваливаются по таймауту, перебивают порог большинства, и вердикт скачет;
+// замер скорости на той же слабой сети тоже шумит. Решение — применять новый
+// вердикт только после 2 подряд одинаковых. Применяется ТОЛЬКО в фоне
+// (CheckWorker): там нет пользователя, флап меняет виджет и шлёт спам-уведомления.
+// Ручная проверка и тап по виджету показывают результат СРАЗУ (пользователь сам
+// инициировал и видит замеры — может перепроверить).
+object Hysteresis {
+    private const val PENDING = "pending_verdict"
+    private const val PENDING_N = "pending_verdict_n"
+    const val NEEDED = 2
+
+    // Возвращает вердикт, который можно показать/сохранить: пока новый вердикт
+    // не подтверждён NEEDED раз подряд, держим прежний сохранённый (last_verdict).
+    fun settle(prefs: android.content.SharedPreferences, fresh: Verdict): Verdict {
+        val last = prefs.getString("last_verdict", null)
+            ?.let { runCatching { Verdict.valueOf(it) }.getOrNull() }
+        if (fresh == last) {                       // совпал с показываемым — сброс
+            prefs.edit().remove(PENDING).remove(PENDING_N).apply()
+            return fresh
+        }
+        val pend = prefs.getString(PENDING, null)
+            ?.let { runCatching { Verdict.valueOf(it) }.getOrNull() }
+        val n = if (pend == fresh) prefs.getInt(PENDING_N, 0) + 1 else 1
+        if (n >= NEEDED) {                         // подтверждён — применяем
+            prefs.edit().remove(PENDING).remove(PENDING_N).apply()
+            return fresh
+        }
+        prefs.edit().putString(PENDING, fresh.name).putInt(PENDING_N, n).apply()
+        return last ?: fresh                       // держим прежний; нет прежнего — отдаём новый
+    }
 }
 
 // ---------- Фоновая проверка (WorkManager) ----------
@@ -426,6 +598,8 @@ object StatusWidgetUpdater {
     private fun iconFor(verdictName: String?): Int = when (verdictName) {
         Verdict.NORMAL.name -> R.drawable.widget_logo_normal
         Verdict.WHITELIST.name -> R.drawable.widget_logo_whitelist
+        // THROTTLED — сиблинг WHITELIST: та же иконка (отдельный drawable не заводим).
+        Verdict.THROTTLED.name -> R.drawable.widget_logo_whitelist
         Verdict.VPN_OR_ABROAD.name -> R.drawable.widget_logo_vpn
         Verdict.NO_INTERNET.name -> R.drawable.widget_logo_nonet
         else -> R.drawable.widget_logo_neutral  // не проверялось / UNKNOWN
@@ -567,7 +741,16 @@ class WidgetScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
         val a = Scanner.scanGroup(la)
         val b = Scanner.scanGroup(lb)
         val c = Scanner.scanGroup(lc)
-        val verdict = Scanner.verdict(a, b, c)
+        val base = Scanner.verdict(a, b, c)
+        // Доп. сигнал скорости — при NORMAL на мобильной сети (см. Scanner). Тап
+        // по виджету инициирует пользователь, поэтому гистерезис НЕ применяем —
+        // показываем результат сразу (как ручная проверка).
+        val verdict = if (prefs.getBoolean("speed_check_enabled", true) &&
+            base == Verdict.NORMAL && net == "мобильный интернет"
+        ) {
+            val (ref, test) = Scanner.measureSpeed(a, b)
+            Scanner.applySpeedSignal(base, ref, test)
+        } else base
         val operator = if (net == "мобильный интернет") Scanner.operatorName(ctx) else ""
         val now = System.currentTimeMillis()
 
@@ -604,12 +787,26 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
         val a = Scanner.scanGroup(la)
         val b = Scanner.scanGroup(lb)
         val c = Scanner.scanGroup(lc)
-        val verdict = Scanner.verdict(a, b, c)
+        val base = Scanner.verdict(a, b, c)
         val operator = if (net == "мобильный интернет") Scanner.operatorName(ctx) else ""
         val now = System.currentTimeMillis()
 
         val prefs = ctx.getSharedPreferences("netstatus", Context.MODE_PRIVATE)
+
+        // Доп. сигнал скорости — при NORMAL на мобильной сети (см. Scanner).
+        val fresh = if (prefs.getBoolean("speed_check_enabled", true) &&
+            base == Verdict.NORMAL && net == "мобильный интернет"
+        ) {
+            val (ref, test) = Scanner.measureSpeed(a, b)
+            Scanner.applySpeedSignal(base, ref, test)
+        } else base
+
+        // Антифлап: в фоне (без пользователя) меняем сохранённый вердикт и шлём
+        // уведомление только после 2 подряд одинаковых — иначе на слабом сигнале
+        // вердикт скачет и сыплются уведомления. Пока ново не подтверждено,
+        // settle() держит прежний сохранённый вердикт.
         val prev = prefs.getString("last_verdict", null)
+        val verdict = Hysteresis.settle(prefs, fresh)
         if (prev != null && prev != verdict.name) {
             notifyChange(ctx, verdict)
         }
@@ -632,6 +829,7 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
 
         val text = when (v) {
             Verdict.WHITELIST -> "Похоже, включён режим белого списка"
+            Verdict.THROTTLED -> "Сайты отвечают, но скорость вне белого списка почти нулевая"
             Verdict.NORMAL -> "Ограничения сняты: интернет работает как обычно"
             Verdict.NO_INTERNET -> "Интернет пропал полностью"
             Verdict.VPN_OR_ABROAD -> "Открывается всё подряд: похоже, включён VPN"
@@ -764,7 +962,8 @@ fun verdictColors(v: Verdict?): StatusColors {
         Verdict.NORMAL ->
             if (dark) StatusColors(Color(0xFF8BD49C), Color(0xFF1E3B26))
             else StatusColors(Color(0xFF1E6B2A), Color(0xFFDDF3DF))
-        Verdict.WHITELIST ->
+        // THROTTLED делит цвет с WHITELIST (та же «ограничительная» семантика).
+        Verdict.WHITELIST, Verdict.THROTTLED ->
             if (dark) StatusColors(Color(0xFFF2A099), Color(0xFF4A201C))
             else StatusColors(Color(0xFFB3241E), Color(0xFFFBE2E0))
         Verdict.NO_INTERNET ->
@@ -950,6 +1149,9 @@ fun MainScreen(
     var state by scanState
     val prefs = remember { context.getSharedPreferences("netstatus", Context.MODE_PRIVATE) }
     var bgEnabled by remember { mutableStateOf(prefs.getBoolean("bg_enabled", false)) }
+    // Замер реальной полосы вне белого списка (v0.6.2). По умолчанию включён,
+    // но срабатывает только при NORMAL на мобильной сети (см. runScan/воркеры).
+    var speedEnabled by remember { mutableStateOf(prefs.getBoolean("speed_check_enabled", true)) }
 
     // Состояния «развёрнуто» сворачиваемых блоков подняты на уровень экрана,
     // а НЕ хранятся внутри элементов LazyColumn. Уехавший за нижний край
@@ -1114,7 +1316,25 @@ fun MainScreen(
                 val ra = state.groupA
                 val rb = state.groupB
                 val rc = state.groupC
-                val verdict = Scanner.verdict(ra, rb, rc)
+                val baseVerdict = Scanner.verdict(ra, rb, rc)
+
+                // Доп. сигнал скорости: при NORMAL на мобильной сети лёгкий HEAD
+                // не отличает «работает» от «задушено до нуля» (белый список режет
+                // полосу вне списка почти в ноль). Меряем реальную полосу (тумблер
+                // speed_check_enabled). Ручная проверка показывает THROTTLED СРАЗУ,
+                // без гистерезиса: её инициировал пользователь и видит цифры — при
+                // сомнении перепроверит. Пока идёт замер, карточка остаётся
+                // «Проверяю…» (verdict ещё null), это несколько секунд.
+                var verdict = baseVerdict
+                var speedRef = Scanner.SpeedSample("", -1L)
+                var speedTest = Scanner.SpeedSample("", -1L)
+                val speedRan = prefs.getBoolean("speed_check_enabled", true) &&
+                    baseVerdict == Verdict.NORMAL && net == "мобильный интернет"
+                if (speedRan) {
+                    val (r, t) = Scanner.measureSpeed(ra, rb)
+                    speedRef = r; speedTest = t
+                    verdict = Scanner.applySpeedSignal(baseVerdict, r, t)
+                }
 
                 // Запоминаем вердикт (для сравнения фоновой проверкой) и время
                 // проверки (для виджета), затем обновляем виджет на рабочем столе.
@@ -1142,7 +1362,12 @@ fun MainScreen(
                 state = state.copy(
                     running = false,
                     verdict = verdict,
-                    checkedAt = now
+                    checkedAt = now,
+                    speedChecked = speedRan && (speedRef.kbits >= 0 || speedTest.kbits >= 0),
+                    speedRefKbits = speedRef.kbits,
+                    speedTestKbits = speedTest.kbits,
+                    speedRefName = speedRef.name,
+                    speedTestName = speedTest.name
                 )
             } finally {
                 // Страховка: что бы ни случилось выше (исключение, отмена),
@@ -1342,6 +1567,27 @@ fun MainScreen(
                     )
                 }
             }
+            item {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(top = 2.dp)
+                ) {
+                    Switch(
+                        checked = speedEnabled,
+                        modifier = Modifier.tvFocusHighlight(CircleShape),
+                        onCheckedChange = { on ->
+                            speedEnabled = on
+                            prefs.edit().putBoolean("speed_check_enabled", on).apply()
+                        }
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "Замер скорости на мобильной сети",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+            }
             if (state.groupA.isNotEmpty()) {
                 item { GroupCard("Белый список (эталон доступности)", state.groupA, expA) { expA = !expA } }
             }
@@ -1444,17 +1690,24 @@ fun shareVerdict(context: Context, state: ScanState) {
     val verdictText = when (state.verdict) {
         Verdict.NORMAL -> "Всё в норме: ограничений не видно"
         Verdict.WHITELIST -> "Похоже, включён БЕЛЫЙ СПИСОК"
+        Verdict.THROTTLED -> "Сайты открываются, но скорость вне белого списка почти нулевая — вероятен троттлинг"
         Verdict.NO_INTERNET -> "Интернет недоступен вообще"
         Verdict.VPN_OR_ABROAD -> "Открывается всё подряд: похоже, включён VPN или вы вне РФ"
         else -> "Непонятная ситуация"
     }
+    // К троттлингу прикладываем сами цифры асимметрии — ценный сигнал для
+    // отчётов из регионов (видно «B near-zero против A быстрого»).
+    val speedText = if (state.verdict == Verdict.THROTTLED && state.speedChecked)
+        " (${state.speedTestName} ~${speedHuman(state.speedTestKbits)}" +
+        " против ${state.speedRefName} ~${speedHuman(state.speedRefKbits)})"
+    else ""
     val time = java.text.SimpleDateFormat("dd.MM.yyyy 'в' HH:mm", java.util.Locale("ru"))
         .format(java.util.Date())
     // Сеть в том же виде, что и в чипе: «мобильный интернет · Tele2».
     // Оператор есть только для мобильной сети; иначе строка без него.
     val net = if (state.operator.isNotBlank()) "${state.networkType} · ${state.operator}"
               else state.networkType
-    val text = "$verdictText. Сеть: $net. " +
+    val text = "$verdictText$speedText. Сеть: $net. " +
         "Проверено $time приложением „Белый список?“: $SITE_URL"
     val intent = Intent(Intent.ACTION_SEND).apply {
         type = "text/plain"
@@ -1494,9 +1747,19 @@ fun ShareVerdictButton(state: ScanState) {
 fun verdictLabel(v: Verdict): String = when (v) {
     Verdict.NORMAL -> "Всё в норме"
     Verdict.WHITELIST -> "Белый список"
+    Verdict.THROTTLED -> "Скорость ограничена"
     Verdict.NO_INTERNET -> "Нет интернета"
     Verdict.VPN_OR_ABROAD -> "VPN / вне РФ"
     Verdict.UNKNOWN -> "Непонятно"
+}
+
+// Полоса в человеческий вид: «0,1 Мбит/с» / «450 кбит/с» / «—» (нет замера).
+fun speedHuman(kbits: Long): String = when {
+    kbits < 0 -> "—"
+    kbits >= 1000 -> java.text.DecimalFormat(
+        "0.#", java.text.DecimalFormatSymbols(java.util.Locale("ru"))
+    ).format(kbits / 1000.0) + " Мбит/с"
+    else -> "$kbits кбит/с"
 }
 
 // Вторая строка: «сеть · оператор · источник». «мобильный интернет» сокращаем
@@ -2059,20 +2322,27 @@ fun VerdictCard(state: ScanState) {
     val text = when (state.verdict) {
         Verdict.NORMAL -> "Всё в норме:\nограничений не видно"
         Verdict.WHITELIST -> "Похоже, включён\nБЕЛЫЙ СПИСОК"
+        Verdict.THROTTLED -> "Сайты открываются,\nно скорость вне белого списка почти нулевая"
         Verdict.NO_INTERNET -> "Интернет недоступен вообще"
         Verdict.VPN_OR_ABROAD -> "Открывается всё подряд: похоже, включён VPN или вы вне РФ"
         Verdict.UNKNOWN -> "Непонятная ситуация, попробуйте ещё раз"
         null -> if (state.running) "Проверяю…" else "Нажмите «Проверить»"
     }
     val colors = verdictColors(state.verdict)
+    // Подпись с замерами — только для THROTTLED: видно саму асимметрию,
+    // ради которой вердикт и поднят (тест near-zero против быстрого эталона).
+    val speedLine = if (state.verdict == Verdict.THROTTLED && state.speedChecked)
+        "${state.speedTestName} ~${speedHuman(state.speedTestKbits)}  ·  " +
+        "${state.speedRefName} ~${speedHuman(state.speedRefKbits)}"
+    else null
     Surface(
         Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         color = colors.container
     ) {
-        Box(
-            Modifier.padding(horizontal = 20.dp, vertical = 24.dp),
-            contentAlignment = Alignment.Center
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 text,
@@ -2083,6 +2353,16 @@ fun VerdictCard(state: ScanState) {
                 lineHeight = 26.sp,
                 modifier = Modifier.fillMaxWidth()
             )
+            if (speedLine != null) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    speedLine,
+                    color = colors.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
         }
     }
 }
