@@ -133,7 +133,11 @@ data class LogEntry(
     val verdict: Verdict,
     val net: String,
     val operator: String,
-    val source: CheckSource
+    val source: CheckSource,
+    // Замер полосы (v0.6.2), кбит/с; -1 — замер не проводился/не удался.
+    // test — проба вне списка (группа B), ref — эталон (группа A).
+    val testKbits: Long = -1L,
+    val refKbits: Long = -1L
 )
 
 data class ScanState(
@@ -279,6 +283,10 @@ object CheckLog {
                 .put("n", e.net)
                 .put("o", e.operator)
                 .put("s", e.source.name)
+                // Полоса (кбит/с); пишем только при реальном замере, чтобы не
+                // раздувать старые записи. -1 при чтении — замера не было.
+                .apply { if (e.testKbits >= 0) put("tk", e.testKbits) }
+                .apply { if (e.refKbits >= 0) put("rk", e.refKbits) }
         )
         val cutoff = System.currentTimeMillis() - RETENTION_MS
         val kept = JSONArray()
@@ -299,7 +307,10 @@ object CheckLog {
             val v = runCatching { Verdict.valueOf(o.getString("v")) }.getOrNull() ?: continue
             val s = runCatching { CheckSource.valueOf(o.getString("s")) }.getOrNull()
                 ?: CheckSource.BACKGROUND
-            out.add(LogEntry(o.optLong("t"), v, o.optString("n"), o.optString("o"), s))
+            out.add(LogEntry(
+                o.optLong("t"), v, o.optString("n"), o.optString("o"), s,
+                o.optLong("tk", -1L), o.optLong("rk", -1L)
+            ))
         }
         out.reverse()
         return out
@@ -745,11 +756,14 @@ class WidgetScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
         // Доп. сигнал скорости — при NORMAL на мобильной сети (см. Scanner). Тап
         // по виджету инициирует пользователь, поэтому гистерезис НЕ применяем —
         // показываем результат сразу (как ручная проверка).
+        var ref = Scanner.SpeedSample("", -1L)
+        var test = Scanner.SpeedSample("", -1L)
         val verdict = if (prefs.getBoolean("speed_check_enabled", true) &&
             base == Verdict.NORMAL && net == "мобильный интернет"
         ) {
-            val (ref, test) = Scanner.measureSpeed(a, b)
-            Scanner.applySpeedSignal(base, ref, test)
+            val (r, t) = Scanner.measureSpeed(a, b)
+            ref = r; test = t
+            Scanner.applySpeedSignal(base, r, t)
         } else base
         val operator = if (net == "мобильный интернет") Scanner.operatorName(ctx) else ""
         val now = System.currentTimeMillis()
@@ -760,7 +774,7 @@ class WidgetScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
             .putString("last_net", net)
             .putString("last_operator", operator)
             .apply()
-        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.WIDGET))
+        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.WIDGET, test.kbits, ref.kbits))
         StatusWidgetUpdater.update(ctx)
         return Result.success()
     }
@@ -794,11 +808,14 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
         val prefs = ctx.getSharedPreferences("netstatus", Context.MODE_PRIVATE)
 
         // Доп. сигнал скорости — при NORMAL на мобильной сети (см. Scanner).
+        var ref = Scanner.SpeedSample("", -1L)
+        var test = Scanner.SpeedSample("", -1L)
         val fresh = if (prefs.getBoolean("speed_check_enabled", true) &&
             base == Verdict.NORMAL && net == "мобильный интернет"
         ) {
-            val (ref, test) = Scanner.measureSpeed(a, b)
-            Scanner.applySpeedSignal(base, ref, test)
+            val (r, t) = Scanner.measureSpeed(a, b)
+            ref = r; test = t
+            Scanner.applySpeedSignal(base, r, t)
         } else base
 
         // Антифлап: в фоне (без пользователя) меняем сохранённый вердикт и шлём
@@ -816,7 +833,7 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
             .putString("last_net", net)
             .putString("last_operator", operator)
             .apply()
-        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.BACKGROUND))
+        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.BACKGROUND, test.kbits, ref.kbits))
         StatusWidgetUpdater.update(ctx)
         return Result.success()
     }
@@ -1355,7 +1372,10 @@ fun MainScreen(
 
                 // Журнал — только на пользовательскую проверку (см. выше).
                 if (countsForReview) {
-                    val entry = LogEntry(now, verdict, net, operator, CheckSource.MANUAL)
+                    val entry = LogEntry(
+                        now, verdict, net, operator, CheckSource.MANUAL,
+                        speedTest.kbits, speedRef.kbits
+                    )
                     withContext(Dispatchers.IO) { CheckLog.append(context, entry) }
                 }
 
@@ -1806,7 +1826,10 @@ fun shareLogCsv(context: Context) {
     val fmtTime = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("ru"))
     val sb = StringBuilder()
     sb.append('\uFEFF') // BOM
-    sb.append("Дата;Время;Вердикт;Сеть;Оператор;Источник\r\n")
+    // Две колонки полосы (кбит/с) — для калибровки порогов троттлинга. Пусто,
+    // если замера не было (не NORMAL/не мобильная/выключено/не удалось).
+    sb.append("Дата;Время;Вердикт;Сеть;Оператор;Источник;Полоса вне списка (кбит/с);Полоса эталон (кбит/с)\r\n")
+    fun kbitsCell(k: Long) = if (k >= 0) k.toString() else ""
     for (e in entries) {
         val d = java.util.Date(e.ts)
         sb.append(fmtDate.format(d)).append(';')
@@ -1814,7 +1837,9 @@ fun shareLogCsv(context: Context) {
             .append(csvCell(verdictLabel(e.verdict))).append(';')
             .append(csvCell(e.net)).append(';')
             .append(csvCell(e.operator)).append(';')
-            .append(csvCell(e.source.label)).append("\r\n")
+            .append(csvCell(e.source.label)).append(';')
+            .append(kbitsCell(e.testKbits)).append(';')
+            .append(kbitsCell(e.refKbits)).append("\r\n")
     }
     try {
         val dir = java.io.File(context.cacheDir, "export").apply { mkdirs() }
@@ -2329,9 +2354,11 @@ fun VerdictCard(state: ScanState) {
         null -> if (state.running) "Проверяю…" else "Нажмите «Проверить»"
     }
     val colors = verdictColors(state.verdict)
-    // Подпись с замерами — только для THROTTLED: видно саму асимметрию,
-    // ради которой вердикт и поднят (тест near-zero против быстрого эталона).
-    val speedLine = if (state.verdict == Verdict.THROTTLED && state.speedChecked)
+    // Подпись с замерами — всегда, когда замер проводился (не только THROTTLED):
+    // при NORMAL показывает, что скорость в норме и что замер реально работает,
+    // при THROTTLED — асимметрию, ради которой вердикт поднят. Формат:
+    // «вне списка B ~X · эталон A ~Y».
+    val speedLine = if (state.speedChecked)
         "${state.speedTestName} ~${speedHuman(state.speedTestKbits)}  ·  " +
         "${state.speedRefName} ~${speedHuman(state.speedRefKbits)}"
     else null
