@@ -758,9 +758,7 @@ class WidgetScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
         // показываем результат сразу (как ручная проверка).
         var ref = Scanner.SpeedSample("", -1L)
         var test = Scanner.SpeedSample("", -1L)
-        val verdict = if (prefs.getBoolean("speed_check_enabled", true) &&
-            base == Verdict.NORMAL && net == "мобильный интернет"
-        ) {
+        val verdict = if (base == Verdict.NORMAL && net == "мобильный интернет") {
             val (r, t) = Scanner.measureSpeed(a, b)
             ref = r; test = t
             Scanner.applySpeedSignal(base, r, t)
@@ -807,16 +805,13 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
 
         val prefs = ctx.getSharedPreferences("netstatus", Context.MODE_PRIVATE)
 
-        // Доп. сигнал скорости — при NORMAL на мобильной сети (см. Scanner).
-        var ref = Scanner.SpeedSample("", -1L)
-        var test = Scanner.SpeedSample("", -1L)
-        val fresh = if (prefs.getBoolean("speed_check_enabled", true) &&
-            base == Verdict.NORMAL && net == "мобильный интернет"
-        ) {
-            val (r, t) = Scanner.measureSpeed(a, b)
-            ref = r; test = t
-            Scanner.applySpeedSignal(base, r, t)
-        } else base
+        // Фон НЕ меряет скорость: на мобильной это ~1 МБ на проверку, а фон идёт
+        // каждые ~15 мин — набегал бы заметный трафик. Фон делает только
+        // reachability; замер скорости — в ручной проверке и по тапу виджета (их
+        // инициирует пользователь). Троттлинг белого списка — состояние
+        // устойчивое, поэтому ручная проверка его ловит. Гистерезис ниже остаётся
+        // антифлапом для reachability-вердикта на слабом сигнале.
+        val fresh = base
 
         // Антифлап: в фоне (без пользователя) меняем сохранённый вердикт и шлём
         // уведомление только после 2 подряд одинаковых — иначе на слабом сигнале
@@ -833,7 +828,7 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
             .putString("last_net", net)
             .putString("last_operator", operator)
             .apply()
-        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.BACKGROUND, test.kbits, ref.kbits))
+        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.BACKGROUND))
         StatusWidgetUpdater.update(ctx)
         return Result.success()
     }
@@ -1166,9 +1161,6 @@ fun MainScreen(
     var state by scanState
     val prefs = remember { context.getSharedPreferences("netstatus", Context.MODE_PRIVATE) }
     var bgEnabled by remember { mutableStateOf(prefs.getBoolean("bg_enabled", false)) }
-    // Замер реальной полосы вне белого списка (v0.6.2). По умолчанию включён,
-    // но срабатывает только при NORMAL на мобильной сети (см. runScan/воркеры).
-    var speedEnabled by remember { mutableStateOf(prefs.getBoolean("speed_check_enabled", true)) }
 
     // Состояния «развёрнуто» сворачиваемых блоков подняты на уровень экрана,
     // а НЕ хранятся внутри элементов LazyColumn. Уехавший за нижний край
@@ -1337,16 +1329,16 @@ fun MainScreen(
 
                 // Доп. сигнал скорости: при NORMAL на мобильной сети лёгкий HEAD
                 // не отличает «работает» от «задушено до нуля» (белый список режет
-                // полосу вне списка почти в ноль). Меряем реальную полосу (тумблер
-                // speed_check_enabled). Ручная проверка показывает THROTTLED СРАЗУ,
-                // без гистерезиса: её инициировал пользователь и видит цифры — при
-                // сомнении перепроверит. Пока идёт замер, карточка остаётся
-                // «Проверяю…» (verdict ещё null), это несколько секунд.
+                // полосу вне списка почти в ноль). Ручная проверка показывает
+                // THROTTLED СРАЗУ, без гистерезиса: её инициировал пользователь и
+                // видит цифры — при сомнении перепроверит. Пока идёт замер, карточка
+                // остаётся «Проверяю…» (verdict ещё null), это несколько секунд.
                 var verdict = baseVerdict
                 var speedRef = Scanner.SpeedSample("", -1L)
                 var speedTest = Scanner.SpeedSample("", -1L)
-                val speedRan = prefs.getBoolean("speed_check_enabled", true) &&
-                    baseVerdict == Verdict.NORMAL && net == "мобильный интернет"
+                // Замер — вшитая часть проверки (без тумблера): срабатывает только
+                // при NORMAL на мобильной сети, где и прячется троттлинг белого списка.
+                val speedRan = baseVerdict == Verdict.NORMAL && net == "мобильный интернет"
                 if (speedRan) {
                     val (r, t) = Scanner.measureSpeed(ra, rb)
                     speedRef = r; speedTest = t
@@ -1587,27 +1579,6 @@ fun MainScreen(
                     )
                 }
             }
-            item {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(top = 2.dp)
-                ) {
-                    Switch(
-                        checked = speedEnabled,
-                        modifier = Modifier.tvFocusHighlight(CircleShape),
-                        onCheckedChange = { on ->
-                            speedEnabled = on
-                            prefs.edit().putBoolean("speed_check_enabled", on).apply()
-                        }
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        "Замер скорости на мобильной сети",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                }
-            }
             if (state.groupA.isNotEmpty()) {
                 item { GroupCard("Белый список (эталон доступности)", state.groupA, expA) { expA = !expA } }
             }
@@ -1786,10 +1757,15 @@ fun speedHuman(kbits: Long): String = when {
 // до «мобильный» — только для показа; в CSV уходит полный вид сети.
 private fun logContextLine(e: LogEntry): String {
     val net = if (e.net == "мобильный интернет") "мобильный" else e.net
-    val parts = ArrayList<String>(3)
+    val parts = ArrayList<String>(4)
     parts.add(net)
     if (e.operator.isNotBlank()) parts.add(e.operator)
     parts.add(e.source.label)
+    // Скорость в журнале (была только в CSV) — компактно, когда замер был.
+    if (e.testKbits >= 0) {
+        val ref = if (e.refKbits >= 0) " / ${speedHuman(e.refKbits)}" else ""
+        parts.add("${speedHuman(e.testKbits)}$ref")
+    }
     return parts.joinToString(" · ")
 }
 
