@@ -480,6 +480,9 @@ object Scanner {
     // списке тоже раздувает) из полосы исключаем — режут именно устойчивый поток.
     private suspend fun rawMeasure(url: String): Long = withContext(Dispatchers.IO) {
         var conn: HttpURLConnection? = null
+        var total = 0L
+        var started = 0L
+        var hitDeadline = false
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 4000
@@ -497,29 +500,38 @@ object Scanner {
             conn.connect()
             val input = conn.inputStream
             val buf = ByteArray(16 * 1024)
-            var total = 0L
-            var started = 0L
             val deadline = System.currentTimeMillis() + SPEED_BUDGET_MS
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                if (started == 0L) started = System.currentTimeMillis()
-                total += n
-                if (total >= SPEED_CAP_BYTES || System.currentTimeMillis() >= deadline) break
+            try {
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    if (started == 0L) started = System.currentTimeMillis()
+                    total += n
+                    if (total >= SPEED_CAP_BYTES) break
+                    if (System.currentTimeMillis() >= deadline) { hitDeadline = true; break }
+                }
+            } catch (e: Exception) {
+                // Поток оборвался посреди чтения (reset/timeout). Это тоже результат:
+                // при жёстком троттлинге вне списка канал рвётся на нескольких КБ
+                // (замеры: 200 КБ → обрыв на 5–7 КБ). Сохраняем, сколько успели.
             }
             input.close()
-            when {
-                started == 0L -> -1L                      // ни байта не пришло
-                total < SPEED_MIN_SAMPLE_BYTES -> -1L     // мало данных => неинформативно
-                else -> {
-                    val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
-                    total * 8L / elapsed                  // байты*8/мс == кбит/с
-                }
-            }
         } catch (e: Exception) {
-            -1L
+            // connect/заголовки не удались — ни байта (started останется 0).
         } finally {
             conn?.disconnect()
+        }
+        val elapsed = (System.currentTimeMillis() - started).coerceAtLeast(1L)
+        when {
+            started == 0L -> -1L                       // ни байта — провал/недоступен (решает reachability)
+            total >= SPEED_MIN_SAMPLE_BYTES -> total * 8L / elapsed   // данных хватает — надёжно
+            // Мало байт. Если ВРЕМЯ потрачено (упёрлись в бюджет, либо поток встал/
+            // оборвался спустя секунду+) — это near-zero троттлинг, отдаём реальную
+            // (низкую) скорость. Если же быстро пришёл EOF — просто короткий ответ,
+            // замер неинформативен. Этот случай и ловит самый жёсткий троттлинг,
+            // который прежний guard «< MIN_SAMPLE → -1» ошибочно прятал.
+            hitDeadline || elapsed >= 1000L -> total * 8L / elapsed
+            else -> -1L
         }
     }
 
@@ -557,6 +569,46 @@ object Scanner {
         if (ref.kbits < SPEED_REF_MIN_KBITS) return base
         if (test.kbits > SPEED_TEST_MAX_KBITS) return base
         if (test.kbits > 0 && ref.kbits / test.kbits < SPEED_ASYMMETRY) return base
+        return Verdict.THROTTLED
+    }
+
+    // ---------- Сигнал по пингу (задержке), v0.6.2 ----------
+    //
+    // Повод: отзыв — «10–20× разница в пинге между белосписковыми и обычными
+    // сайтами, а показывает „без ограничений“; при 5000 мс сайтом не пользоваться».
+    // Пинг мы УЖЕ меряем (ms у каждой пробы) — сигнал бесплатен по трафику и
+    // работает в фоне, в отличие от замера скорости. Признак тот же — АСИММЕТРИЯ:
+    // эталон (A) быстрый, тест (B) болезненно медленный. Медленны обе группы —
+    // слабый сигнал/сота, не флагуем.
+    //
+    // Оговорка: наш ms — время лёгкого HEAD, т.е. НИЖНЯЯ оценка реальной задержки
+    // (полную страницу по задушенному каналу раздувает сильнее, а при ~5000 мс
+    // HEAD вообще отвалится по таймауту в недоступность). Поэтому замер скорости
+    // остаётся более точным подтверждением, а пинг — бесплатным фоновым сигналом.
+    //
+    // Открытые данные (дек 2026): при белых списках скорость вне списка режут до
+    // ~14–128 кбит/с, падение в ~17–18×; эти пороги уверенно под это попадают.
+    const val LAT_TEST_MIN_MS = 1_500L   // медиана B на/выше — болезненно медленно
+    const val LAT_REF_MAX_MS  = 700L     // медиана A на/ниже — эталон здоров
+    const val LAT_ASYMMETRY   = 5L       // медиана B >= 5x медианы A
+    const val RED_MS          = 1_500L   // порог покраснения «мс» у строки сайта
+
+    private fun medianMs(res: List<ProbeResult>): Long {
+        val v = res.filter { it.ok }.map { it.ms }.sorted()
+        return if (v.isEmpty()) -1L else v[v.size / 2]
+    }
+
+    // Пост-слой: поднимает NORMAL -> THROTTLED по асимметрии пинга. Бесплатно по
+    // трафику, поэтому применяется ВЕЗДЕ (ручная/виджет/фон). verdict() не трогаем.
+    fun applyLatencySignal(base: Verdict, aRes: List<ProbeResult>, bRes: List<ProbeResult>): Verdict {
+        if (base != Verdict.NORMAL) return base
+        // Нужно хотя бы по 2 живых сайта в группе — иначе медиана ненадёжна.
+        if (aRes.count { it.ok } < 2 || bRes.count { it.ok } < 2) return base
+        val a = medianMs(aRes); val b = medianMs(bRes)
+        if (a < 0 || b < 0) return base
+        if (a > LAT_REF_MAX_MS) return base      // эталон сам медленный => слабый сигнал/сота
+        if (b < LAT_TEST_MIN_MS) return base     // тест не болезненно медленный
+        if (a > 0 && b / a < LAT_ASYMMETRY) return base
         return Verdict.THROTTLED
     }
 }
@@ -756,13 +808,16 @@ class WidgetScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
         // Доп. сигнал скорости — при NORMAL на мобильной сети (см. Scanner). Тап
         // по виджету инициирует пользователь, поэтому гистерезис НЕ применяем —
         // показываем результат сразу (как ручная проверка).
+        // Сигнал по пингу — бесплатный, применяем всегда. Скорость — только если
+        // пинг не флагнул (тап по виджету инициирует пользователь, гистерезис не нужен).
+        val lat = Scanner.applyLatencySignal(base, a, b)
         var ref = Scanner.SpeedSample("", -1L)
         var test = Scanner.SpeedSample("", -1L)
-        val verdict = if (base == Verdict.NORMAL && net == "мобильный интернет") {
+        val verdict = if (lat == Verdict.NORMAL && net == "мобильный интернет") {
             val (r, t) = Scanner.measureSpeed(a, b)
             ref = r; test = t
-            Scanner.applySpeedSignal(base, r, t)
-        } else base
+            Scanner.applySpeedSignal(lat, r, t)
+        } else lat
         val operator = if (net == "мобильный интернет") Scanner.operatorName(ctx) else ""
         val now = System.currentTimeMillis()
 
@@ -805,13 +860,12 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
 
         val prefs = ctx.getSharedPreferences("netstatus", Context.MODE_PRIVATE)
 
-        // Фон НЕ меряет скорость: на мобильной это ~1 МБ на проверку, а фон идёт
-        // каждые ~15 мин — набегал бы заметный трафик. Фон делает только
-        // reachability; замер скорости — в ручной проверке и по тапу виджета (их
-        // инициирует пользователь). Троттлинг белого списка — состояние
-        // устойчивое, поэтому ручная проверка его ловит. Гистерезис ниже остаётся
-        // антифлапом для reachability-вердикта на слабом сигнале.
-        val fresh = base
+        // Фон применяет сигнал по ПИНГУ (бесплатно по трафику) — так троттлинг
+        // снова ловится автоматически и шлётся уведомление. Скорость фон НЕ меряет:
+        // на мобильной это ~1 МБ на проверку каждые ~15 мин — набегал бы заметный
+        // трафик; точный замер скорости остаётся в ручной проверке и по тапу
+        // виджета. Гистерезис ниже гасит флап на слабом сигнале.
+        val fresh = Scanner.applyLatencySignal(base, a, b)
 
         // Антифлап: в фоне (без пользователя) меняем сохранённый вердикт и шлём
         // уведомление только после 2 подряд одинаковых — иначе на слабом сигнале
@@ -1327,22 +1381,24 @@ fun MainScreen(
                 val rc = state.groupC
                 val baseVerdict = Scanner.verdict(ra, rb, rc)
 
+                // Сигнал по пингу — бесплатный по трафику, применяем всегда (ловит
+                // асимметрию задержки «эталон быстрый, тест болезненно медленный»).
+                val latVerdict = Scanner.applyLatencySignal(baseVerdict, ra, rb)
+
                 // Доп. сигнал скорости: при NORMAL на мобильной сети лёгкий HEAD
-                // не отличает «работает» от «задушено до нуля» (белый список режет
-                // полосу вне списка почти в ноль). Ручная проверка показывает
-                // THROTTLED СРАЗУ, без гистерезиса: её инициировал пользователь и
-                // видит цифры — при сомнении перепроверит. Пока идёт замер, карточка
+                // не отличает «работает» от «задушено до нуля». Меряем скорость,
+                // только если пинг ещё НЕ флагнул троттлинг (экономим ~1 МБ трафика).
+                // Ручная проверка показывает THROTTLED СРАЗУ, без гистерезиса: её
+                // инициировал пользователь и видит цифры. Пока идёт замер, карточка
                 // остаётся «Проверяю…» (verdict ещё null), это несколько секунд.
-                var verdict = baseVerdict
+                var verdict = latVerdict
                 var speedRef = Scanner.SpeedSample("", -1L)
                 var speedTest = Scanner.SpeedSample("", -1L)
-                // Замер — вшитая часть проверки (без тумблера): срабатывает только
-                // при NORMAL на мобильной сети, где и прячется троттлинг белого списка.
-                val speedRan = baseVerdict == Verdict.NORMAL && net == "мобильный интернет"
+                val speedRan = latVerdict == Verdict.NORMAL && net == "мобильный интернет"
                 if (speedRan) {
                     val (r, t) = Scanner.measureSpeed(ra, rb)
                     speedRef = r; speedTest = t
-                    verdict = Scanner.applySpeedSignal(baseVerdict, r, t)
+                    verdict = Scanner.applySpeedSignal(latVerdict, r, t)
                 }
 
                 // Запоминаем вердикт (для сравнения фоновой проверкой) и время
@@ -1629,9 +1685,11 @@ fun NetworkChip(networkType: String, operator: String, expanded: Boolean, onTogg
         }
     }
 
-    // Для мобильной сети дописываем оператора: «мобильный интернет · Tele2».
-    val label = if (operator.isNotBlank()) "Сеть: $networkType · $operator"
-                else "Сеть: $networkType"
+    // Для мобильной сети дописываем оператора: «моб. интернет · Tele2».
+    // Сокращаем только ПОКАЗ: логика сравнивает полную строку networkType.
+    val shown = if (networkType == "мобильный интернет") "моб. интернет" else networkType
+    val label = if (operator.isNotBlank()) "Сеть: $shown · $operator"
+                else "Сеть: $shown"
 
     Column {
         Surface(
@@ -1753,18 +1811,25 @@ fun speedHuman(kbits: Long): String = when {
     else -> "$kbits кбит/с"
 }
 
-// Вторая строка: «сеть · оператор · источник». «мобильный интернет» сокращаем
-// до «мобильный» — только для показа; в CSV уходит полный вид сети.
+// Компактная скорость для журнала: только число в Мбит/с с одним знаком, через
+// запятую, без единиц. В строке идёт как «тест/эталон»: «2,1/5,5» — коротко,
+// чтобы строка не переносилась (единицы подразумеваются, на карточке они есть).
+fun speedShort(kbits: Long): String =
+    java.text.DecimalFormat("0.#", java.text.DecimalFormatSymbols(java.util.Locale("ru")))
+        .format(kbits / 1000.0)
+
+// Вторая строка: «сеть · оператор · источник [· скорость]». «мобильный интернет»
+// сокращаем до «моб.» — только для показа; в CSV уходит полный вид сети.
 private fun logContextLine(e: LogEntry): String {
-    val net = if (e.net == "мобильный интернет") "мобильный" else e.net
+    val net = if (e.net == "мобильный интернет") "моб." else e.net
     val parts = ArrayList<String>(4)
     parts.add(net)
     if (e.operator.isNotBlank()) parts.add(e.operator)
     parts.add(e.source.label)
-    // Скорость в журнале (была только в CSV) — компактно, когда замер был.
+    // Скорость в журнале — компактно, только цифрами «тест/эталон», когда замер был.
     if (e.testKbits >= 0) {
-        val ref = if (e.refKbits >= 0) " / ${speedHuman(e.refKbits)}" else ""
-        parts.add("${speedHuman(e.testKbits)}$ref")
+        val ref = if (e.refKbits >= 0) "/${speedShort(e.refKbits)}" else ""
+        parts.add("${speedShort(e.testKbits)}$ref")
     }
     return parts.joinToString(" · ")
 }
@@ -1792,11 +1857,13 @@ private fun csvCell(s: String): String =
 // Выгрузка журнала в CSV и системное «Поделиться». Разделитель «;» и BOM UTF-8 —
 // чтобы русский Excel не ломал кириллицу и сам разложил по столбцам. Даты полные,
 // с годом. Файл кладём в cache/export и отдаём через FileProvider.
-fun shareLogCsv(context: Context) {
+// Готовит CSV журнала в cache/export и возвращает его Uri (или null + тост, если
+// журнал пуст или файл не записался). Общий код для «Поделиться» и «Отправить лог».
+private fun prepareLogCsv(context: Context): android.net.Uri? {
     val entries = CheckLog.load(context) // новые сверху
     if (entries.isEmpty()) {
         Toast.makeText(context, "Журнал пуст", Toast.LENGTH_SHORT).show()
-        return
+        return null
     }
     val fmtDate = java.text.SimpleDateFormat("dd.MM.yyyy", java.util.Locale("ru"))
     val fmtTime = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale("ru"))
@@ -1817,25 +1884,49 @@ fun shareLogCsv(context: Context) {
             .append(kbitsCell(e.testKbits)).append(';')
             .append(kbitsCell(e.refKbits)).append("\r\n")
     }
-    try {
+    return try {
         val dir = java.io.File(context.cacheDir, "export").apply { mkdirs() }
-        // Старые выгрузки в кэше чистим, чтобы не копились.
-        dir.listFiles()?.forEach { it.delete() }
-        // Дата и время выгрузки в имени — чтобы файл было удобно отличать визуально
-        // (формат ДД-ММ-ГГГГ_ЧЧ-ММ, без двоеточий — они недопустимы в именах файлов).
+        dir.listFiles()?.forEach { it.delete() }   // старые выгрузки чистим
+        // Дата и время в имени (ДД-ММ-ГГГГ_ЧЧ-ММ, без двоеточий — они недопустимы).
         val stamp = java.text.SimpleDateFormat("dd-MM-yyyy_HH-mm", java.util.Locale("ru"))
             .format(java.util.Date())
         val file = java.io.File(dir, "belyj-spisok-log_$stamp.csv")
         file.writeText(sb.toString(), Charsets.UTF_8)
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/csv"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "Поделиться журналом"))
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
     } catch (_: Exception) {
         Toast.makeText(context, "Не удалось подготовить файл", Toast.LENGTH_SHORT).show()
+        null
+    }
+}
+
+// Выгрузка журнала в CSV и системное «Поделиться».
+fun shareLogCsv(context: Context) {
+    val uri = prepareLogCsv(context) ?: return
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/csv"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(intent, "Поделиться журналом"))
+}
+
+// Отправка журнала разработчику: получатель и тема уже подставлены, файл приложен —
+// пользователю остаётся нажать «Отправить» в своём почтовом клиенте. Ничего не
+// уходит само: отправку подтверждает пользователь (принцип «ничего без ведома»).
+fun sendLogToDeveloper(context: Context) {
+    val uri = prepareLogCsv(context) ?: return
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "message/rfc822"
+        putExtra(Intent.EXTRA_EMAIL, arrayOf("belyjspisok@starosta.ru"))
+        putExtra(Intent.EXTRA_SUBJECT, "Лог «Белый список?»")
+        putExtra(Intent.EXTRA_TEXT, "Прикладываю журнал проверок для настройки приложения.")
+        putExtra(Intent.EXTRA_STREAM, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    try {
+        context.startActivity(Intent.createChooser(intent, "Отправить лог разработчику"))
+    } catch (_: Exception) {
+        Toast.makeText(context, "Не найден почтовый клиент", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -2366,6 +2457,48 @@ fun VerdictCard(state: ScanState) {
                     modifier = Modifier.fillMaxWidth()
                 )
             }
+            // Плашка «Помогите проекту» — только при ограничительных вердиктах
+            // (белый список / скорость ограничена), где лог ценен. Заголовок и
+            // кнопка по центру (Column уже центрирует). «Скрыть» прячет плашку
+            // навсегда (log_invite_dismissed), по образцу блока оценки. Не push:
+            // человек видит её, только когда сам упёрся в ограничение и открыл экран.
+            if (state.verdict == Verdict.WHITELIST || state.verdict == Verdict.THROTTLED) {
+                val ctx = LocalContext.current
+                val prefs = remember { ctx.getSharedPreferences("netstatus", Context.MODE_PRIVATE) }
+                var dismissed by remember { mutableStateOf(prefs.getBoolean("log_invite_dismissed", false)) }
+                if (!dismissed) {
+                    Spacer(Modifier.height(16.dp))
+                    HorizontalDivider(
+                        color = colors.content.copy(alpha = 0.25f),
+                        modifier = Modifier.fillMaxWidth(0.9f)
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Text(
+                        "Помогите проекту — пришлите лог",
+                        color = colors.content,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedButton(
+                        onClick = { sendLogToDeveloper(ctx) },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.content),
+                        border = BorderStroke(1.5.dp, colors.content),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp))
+                    ) { Text("Отправить лог разработчику") }
+                    TextButton(
+                        onClick = {
+                            dismissed = true
+                            prefs.edit().putBoolean("log_invite_dismissed", true).apply()
+                        },
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = colors.content.copy(alpha = 0.7f)
+                        )
+                    ) { Text("Скрыть", style = MaterialTheme.typography.bodySmall) }
+                }
+            }
         }
     }
 }
@@ -2424,10 +2557,16 @@ fun ProbeRow(r: ProbeResult) {
         )
         // weight(1f) отдаёт тексту всё оставшееся место, textAlign = End
         // прижимает к правому краю обе строки, если текст ошибки перенёсся.
+        // «Болезненный» пинг (>= RED_MS) — красным и жирным: наглядно у самого
+        // сайта, какой тормозит. Красный — акцент поверх читаемой цифры, плюс
+        // жирность, чтобы сигнал различался и без различения оттенка (дальтонизм).
+        val slow = r.ok && r.ms >= Scanner.RED_MS
         Text(
             if (r.checking) "проверка…" else if (r.ok) "${r.ms} мс" else r.note,
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (slow) MaterialTheme.colorScheme.error
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+            fontWeight = if (slow) FontWeight.Bold else null,
             textAlign = TextAlign.End,
             modifier = Modifier.weight(1f).padding(start = 8.dp)
         )
@@ -3009,6 +3148,41 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
         // Увеличенный отступ сверху визуально отделяет блок от инструкций.
         // Клик по кнопке ставит review_dismissed — тогда и карточка на главной
         // больше не появится.
+        // Блок «Помочь проекту» — отправка журнала разработчику. Рядом с блоком
+        // оценки, но отдельным блоком. Только из подвала (showBack), не на
+        // онбординге и не на ТВ. Заметен не всем — но «замерщики» найдут.
+        if (showBack && !isTv) {
+            Spacer(Modifier.height(28.dp))
+            Surface(
+                Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Text(
+                        "Помочь проекту",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Если у вас включают белые списки — пришлите журнал проверок: " +
+                            "по нему я настраиваю, как приложение распознаёт ограничения. " +
+                            "Письмо откроется с уже вложенным файлом, останется нажать «Отправить».",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { sendLogToDeveloper(context) },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp))
+                    ) { Text("Отправить лог разработчику") }
+                }
+            }
+        }
+
         if (showBack && !isTv) {
             Spacer(Modifier.height(28.dp))
             ReviewCard(onEngaged = {
