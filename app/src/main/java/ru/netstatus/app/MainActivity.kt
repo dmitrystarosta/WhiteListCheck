@@ -2488,15 +2488,20 @@ fun VerdictCard(state: ScanState) {
                         border = BorderStroke(1.5.dp, colors.content),
                         modifier = Modifier.tvFocusHighlight(RoundedCornerShape(12.dp))
                     ) { Text("Отправить лог разработчику") }
-                    TextButton(
-                        onClick = {
-                            dismissed = true
-                            prefs.edit().putBoolean("log_invite_dismissed", true).apply()
-                        },
-                        colors = ButtonDefaults.textButtonColors(
-                            contentColor = colors.content.copy(alpha = 0.7f)
-                        )
-                    ) { Text("Скрыть", style = MaterialTheme.typography.bodySmall) }
+                    Spacer(Modifier.height(6.dp))
+                    // Компактный «Скрыть» вместо TextButton: у кнопки своя высота,
+                    // из-за неё снизу карточки получался отступ больше, чем сверху.
+                    Text(
+                        "Скрыть",
+                        color = colors.content.copy(alpha = 0.7f),
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .clickable {
+                                dismissed = true
+                                prefs.edit().putBoolean("log_invite_dismissed", true).apply()
+                            }
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                    )
                 }
             }
         }
@@ -3051,11 +3056,11 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
             }
             Text(
                 "Телефон может сам останавливать приложения, которые работают в " +
-                "фоне. Пара настроек — и «Белый список?» продолжит проверять " +
-                "состояние сети в фоне.",
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+                    "фоне. Пара настроек — и «Белый список?» продолжит проверять " +
+                    "состояние сети в фоне.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
 
         Surface(
             Modifier.fillMaxWidth().padding(top = 12.dp),
@@ -3072,7 +3077,7 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "Разрешите, чтобы получать предупреждение о начале ограничения.",
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(8.dp))
@@ -3122,7 +3127,7 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
                 Text(
                     "Откройте настройки приложения и разрешите автозапуск и работу " +
                         "без ограничений батареи.",
-                    style = MaterialTheme.typography.bodyLarge,
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(8.dp))
@@ -3142,15 +3147,9 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
             modifier = Modifier.padding(top = 14.dp)
         )
 
-        // Блок «нет рекламы» + отзыв — постоянно, но ТОЛЬКО когда экран открыт
-        // из подвала (showBack), не на онбординге: на первом запуске просить
-        // оценку ещё не о чем. На ТВ не показываем (оставить отзыв там неудобно).
-        // Увеличенный отступ сверху визуально отделяет блок от инструкций.
-        // Клик по кнопке ставит review_dismissed — тогда и карточка на главной
-        // больше не появится.
-        // Блок «Помочь проекту» — отправка журнала разработчику. Рядом с блоком
-        // оценки, но отдельным блоком. Только из подвала (showBack), не на
-        // онбординге и не на ТВ. Заметен не всем — но «замерщики» найдут.
+        // Блок «Помочь проекту» — отправка журнала разработчику. Отдельным блоком,
+        // рядом с блоком оценки. Только из подвала (showBack), не на онбординге и
+        // не на ТВ. Заметен не всем — но «замерщики» найдут.
         if (showBack && !isTv) {
             Spacer(Modifier.height(28.dp))
             Surface(
@@ -3170,7 +3169,7 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
                         "Если у вас включают белые списки — пришлите журнал проверок: " +
                             "по нему я настраиваю, как приложение распознаёт ограничения. " +
                             "Письмо откроется с уже вложенным файлом, останется нажать «Отправить».",
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(8.dp))
@@ -3183,6 +3182,9 @@ fun ConnectivityHelpScreen(onDone: () -> Unit, showBack: Boolean) {
             }
         }
 
+        // Блок «нет рекламы» + оценка — только из подвала (showBack), не на
+        // онбординге: на первом запуске просить оценку ещё не о чем. Не на ТВ.
+        // Клик ставит review_dismissed — тогда и карточка на главной не появится.
         if (showBack && !isTv) {
             Spacer(Modifier.height(28.dp))
             ReviewCard(onEngaged = {
