@@ -142,7 +142,12 @@ data class LogEntry(
     // Замер полосы (v0.6.2), кбит/с; -1 — замер не проводился/не удался.
     // test — проба вне списка (группа B), ref — эталон (группа A).
     val testKbits: Long = -1L,
-    val refKbits: Long = -1L
+    val refKbits: Long = -1L,
+    // Медиана пинга групп (мс); -1 — нет данных. Пишется на КАЖДОЙ проверке,
+    // включая фон (пинг и так измеряется, стоит бесплатно) — это полевые данные
+    // для калибровки порогов троттлинга по задержке.
+    val testMs: Long = -1L,
+    val refMs: Long = -1L
 )
 
 data class ScanState(
@@ -292,6 +297,9 @@ object CheckLog {
                 // раздувать старые записи. -1 при чтении — замера не было.
                 .apply { if (e.testKbits >= 0) put("tk", e.testKbits) }
                 .apply { if (e.refKbits >= 0) put("rk", e.refKbits) }
+                // Пинг-медианы (мс); пишем, когда есть данные.
+                .apply { if (e.testMs >= 0) put("tp", e.testMs) }
+                .apply { if (e.refMs >= 0) put("rp", e.refMs) }
         )
         val cutoff = System.currentTimeMillis() - RETENTION_MS
         val kept = JSONArray()
@@ -314,7 +322,8 @@ object CheckLog {
                 ?: CheckSource.BACKGROUND
             out.add(LogEntry(
                 o.optLong("t"), v, o.optString("n"), o.optString("o"), s,
-                o.optLong("tk", -1L), o.optLong("rk", -1L)
+                o.optLong("tk", -1L), o.optLong("rk", -1L),
+                o.optLong("tp", -1L), o.optLong("rp", -1L)
             ))
         }
         out.reverse()
@@ -598,7 +607,7 @@ object Scanner {
     const val LAT_ASYMMETRY   = 5L       // медиана B >= 5x медианы A
     const val RED_MS          = 1_500L   // порог покраснения «мс» у строки сайта
 
-    private fun medianMs(res: List<ProbeResult>): Long {
+    fun medianMs(res: List<ProbeResult>): Long {
         val v = res.filter { it.ok }.map { it.ms }.sorted()
         return if (v.isEmpty()) -1L else v[v.size / 2]
     }
@@ -832,7 +841,10 @@ class WidgetScanWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker
             .putString("last_net", net)
             .putString("last_operator", operator)
             .apply()
-        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.WIDGET, test.kbits, ref.kbits))
+        CheckLog.append(ctx, LogEntry(
+            now, verdict, net, operator, CheckSource.WIDGET, test.kbits, ref.kbits,
+            Scanner.medianMs(b), Scanner.medianMs(a)
+        ))
         StatusWidgetUpdater.update(ctx)
         return Result.success()
     }
@@ -887,7 +899,10 @@ class CheckWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
             .putString("last_net", net)
             .putString("last_operator", operator)
             .apply()
-        CheckLog.append(ctx, LogEntry(now, verdict, net, operator, CheckSource.BACKGROUND))
+        CheckLog.append(ctx, LogEntry(
+            now, verdict, net, operator, CheckSource.BACKGROUND,
+            testMs = Scanner.medianMs(b), refMs = Scanner.medianMs(a)
+        ))
         StatusWidgetUpdater.update(ctx)
         return Result.success()
     }
@@ -1427,7 +1442,8 @@ fun MainScreen(
                 if (countsForReview) {
                     val entry = LogEntry(
                         now, verdict, net, operator, CheckSource.MANUAL,
-                        speedTest.kbits, speedRef.kbits
+                        speedTest.kbits, speedRef.kbits,
+                        Scanner.medianMs(rb), Scanner.medianMs(ra)
                     )
                     withContext(Dispatchers.IO) { CheckLog.append(context, entry) }
                 }
@@ -1876,8 +1892,8 @@ private fun prepareLogCsv(context: Context): android.net.Uri? {
     sb.append('\uFEFF') // BOM
     // Две колонки полосы (кбит/с) — для калибровки порогов троттлинга. Пусто,
     // если замера не было (не NORMAL/не мобильная/выключено/не удалось).
-    sb.append("Дата;Время;Вердикт;Сеть;Оператор;Источник;Полоса вне списка (кбит/с);Полоса эталон (кбит/с)\r\n")
-    fun kbitsCell(k: Long) = if (k >= 0) k.toString() else ""
+    sb.append("Дата;Время;Вердикт;Сеть;Оператор;Источник;Полоса вне списка (кбит/с);Полоса эталон (кбит/с);Пинг вне списка (мс);Пинг эталон (мс)\r\n")
+    fun numCell(k: Long) = if (k >= 0) k.toString() else ""
     for (e in entries) {
         val d = java.util.Date(e.ts)
         sb.append(fmtDate.format(d)).append(';')
@@ -1886,8 +1902,10 @@ private fun prepareLogCsv(context: Context): android.net.Uri? {
             .append(csvCell(e.net)).append(';')
             .append(csvCell(e.operator)).append(';')
             .append(csvCell(e.source.label)).append(';')
-            .append(kbitsCell(e.testKbits)).append(';')
-            .append(kbitsCell(e.refKbits)).append("\r\n")
+            .append(numCell(e.testKbits)).append(';')
+            .append(numCell(e.refKbits)).append(';')
+            .append(numCell(e.testMs)).append(';')
+            .append(numCell(e.refMs)).append("\r\n")
     }
     return try {
         val dir = java.io.File(context.cacheDir, "export").apply { mkdirs() }
