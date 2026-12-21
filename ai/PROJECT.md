@@ -1,13 +1,14 @@
 # PROJECT.md
 
 Техническая документация проекта WhiteListCheck. Меняется редко.
-Актуально на v0.5.4 (versionCode 16).
+Актуально на v0.6.2 (versionCode 20).
 
 ## Описание проекта
 
 «Белый список?» — Android-приложение для диагностики режима «белого списка»
-мобильного интернета в РФ. Определяет по доступности трёх групп сайтов,
-что происходит с сетью: норма / белый список / нет интернета / VPN.
+мобильного интернета в РФ. Определяет по доступности трёх групп сайтов
+(плюс замер скорости/пинга вне списка, v0.6.2), что происходит с сетью:
+норма / белый список / скорость ограничена (троттлинг) / нет интернета / VPN.
 
 - Репозиторий: https://github.com/dmitrystarosta/WhiteListCheck
   (переименован из NetStatus; старые ссылки работают через редирект GitHub)
@@ -22,8 +23,8 @@
 ## Архитектура
 
 Одна Activity (MainActivity), UI на Jetpack Compose, весь код в одном
-Kotlin-файле (~1980 строк). Виджет — на RemoteViews (Compose в виджетах
-не работает в принципе). Логические блоки внутри MainActivity.kt
+Kotlin-файле (~3255 строк на v0.6.2). Виджет — на RemoteViews (Compose
+в виджетах не работает в принципе). Логические блоки внутри MainActivity.kt
 в порядке следования:
 
 **Константы и модель данных**
@@ -34,6 +35,15 @@ Kotlin-файле (~1980 строк). Виджет — на RemoteViews (Compose
   для синхронизации с виджетом, см. ниже — и `operator` (имя мобильного
   оператора, v0.5.4). `ProbeResult` имеет флаг `checking` (v0.5.4) — строка
   «проверяется», рисуется крутилкой до прихода ответа
+- `Verdict` (v0.6.2) — enum из 6 значений: NO_INTERNET, WHITELIST, NORMAL,
+  VPN_OR_ABROAD, UNKNOWN, **THROTTLED** («скорость ограничена»). THROTTLED
+  добавлен ПОСЛЕДНИМ намеренно: вердикт хранится в prefs по `.name`, порядок
+  старых значений менять нельзя. По смыслу THROTTLED — сиблинг WHITELIST
+  (та же иконка/цвет): троттлинг до нуля вне списка = та же недоступность,
+  только мягче.
+- `LogEntry` (v0.6.0; расширен v0.6.2) — += `testKbits/refKbits/testMs/refMs`
+  (скорость и медианный пинг вне списка/эталона; дефолт -1L). Ключи
+  сериализации: `tk/rk/tp/rp`. Пишутся в «Историю» и CSV (10 колонок).
 
 **Списки сайтов**
 - `ProbeConfig` — встроенные списки (defaultA/B/C), константа
@@ -51,6 +61,24 @@ Kotlin-файле (~1980 строк). Виджет — на RemoteViews (Compose
   NetworkCapabilities (**TRANSPORT_VPN проверяется ПЕРВЫМ** — с Android 12
   VPN-сеть сообщает и нижележащий транспорт), вычисление вердикта
   по большинству
+- **Детект троттлинга (v0.6.2), сигналы поверх доступности:**
+  - `measureSpeed` → `rawMeasure`/`measureThroughput` — замер скорости вне
+    списка: GET корня ПЕРВОЙ ответившей вне-списочной пробы (работает и с
+    пользовательскими списками), чтение потока ≤ `SPEED_BUDGET_MS=3000 мс`
+    и ≤ `SPEED_CAP_BYTES=512 КБ`, результат кбит/с (`bytes*8/ms`).
+    **Near-zero фикс:** мало данных + потрачено время → низкая скорость,
+    а не «неинформативно» (иначе жёсткий троттлинг до 5–7 КБ маскировался).
+  - `applySpeedSignal` — флаг THROTTLED только если тест ≤ `SPEED_TEST_MAX_KBITS=500`,
+    эталон (А) ≥ `SPEED_REF_MIN_KBITS=2000` и асимметрия ≥ `SPEED_ASYMMETRY=6×`.
+    Скорость меряется ТОЛЬКО при ручной проверке/виджете (в фоне дорого
+    по трафику).
+  - `medianMs` (public) + `applyLatencySignal` — распознавание по асимметрии
+    пинга (работает и в фоне, бесплатно): флаг если медиана Б ≥ `LAT_TEST_MIN_MS=1500`,
+    медиана А ≤ `LAT_REF_MAX_MS=700` и Б ≥ `LAT_ASYMMETRY=5×` А. `RED_MS=1500` —
+    порог покраснения «мс» у строки сайта.
+- `object Hysteresis` (v0.6.2) — `settle()` (NEEDED=2): антифлап, вердикт
+  меняется только после 2 подряд одинаковых результатов. **Только фон**
+  (ручную проверку пользователь инициирует сам). Лечит скачки на слабом сигнале.
 
 **Виджет (v0.5)**
 - `StatusWidgetUpdater` — object: `update()` перерисовывает все
@@ -106,7 +134,20 @@ Kotlin-файле (~1980 строк). Виджет — на RemoteViews (Compose
   (v0.5.3) — онбординг первого запуска и переоткрываемая из подвала
   инструкция; `openAppSettings` — переход в настройки приложения. Все длинные
   экраны прокручиваются (`weight(1f)+verticalScroll`), кнопки закреплены;
-  на ТВ онбординг не показывается (v0.5.4)
+  на ТВ онбординг не показывается (v0.5.4). На «Как остаться на связи?»
+  (v0.6.2) — кнопка «Отправить лог разработчику» (`sendLogToDeveloper`)
+- `CheckSource` / `LogEntry` / `object CheckLog` (v0.6.0) — локальный лог
+  проверок в SharedPreferences (JSON), хранение 30 дней; `HistoryScreen` +
+  `LogRow` + `DayDivider` — экран «История» (цветные строки по вердикту,
+  разделители дней, список новыми сверху); `shareLogCsv` (FileProvider,
+  `file_paths.xml`) — выгрузка CSV. В v0.6.2 добавлены `prepareLogCsv`,
+  `sendLogToDeveloper` (ACTION_SEND message/rfc822 на belyjspisok@starosta.ru
+  с CSV во вложении), колонки скорости/пинга (CSV 10 колонок)
+- **Плашка «Помогите проекту»** (v0.6.2) — inline на карточках вердиктов
+  WHITELIST/THROTTLED: текст + кнопка «Отправить лог разработчику» + «Скрыть»
+  (`log_invite_dismissed`). В `VerdictCard` скорость показана двумя
+  центрированными строками (тест/эталон) под именами сайтов; `speedHuman`
+  использует неразрывный пробел `\u00A0` перед единицами
 
 ## Ключевые решения по состоянию (не ломать)
 
@@ -148,6 +189,16 @@ Kotlin-файле (~1980 строк). Виджет — на RemoteViews (Compose
   фон/виджет и тихая ON_RESUME-пересинхронизация (`countsForReview=false`)
   не считаются. Блок виден в окне `scan_count in 3..5`, прячется после 6 или
   по клику (`review_dismissed`).
+- **`Verdict.THROTTLED` добавлять только В КОНЕЦ enum** (v0.6.2): вердикт
+  хранится в prefs по `.name` — переупорядочивание сломает чтение сохранённых
+  значений у существующих пользователей. Новые вердикты — всегда последними.
+- **Скорость меряется только при ручной проверке/виджете, не в фоне** (v0.6.2):
+  замер скорости — это ~1 МБ на проверку, в фоне (96 раз/сутки) это дорого по
+  трафику. В фоне троттлинг ловится по асимметрии пинга (бесплатно, пинг и так
+  измеряется). Не добавлять `measureSpeed` в `CheckWorker`.
+- **Антифлап-гистерезис — только фон** (v0.6.2): `Hysteresis.settle` держит
+  прежний вердикт до 2 подряд одинаковых. Ручную проверку НЕ гистерезить —
+  пользователь ждёт мгновенной реакции на свой тап.
 
 ## SharedPreferences "netstatus"
 
@@ -160,6 +211,8 @@ Kotlin-файле (~1980 строк). Виджет — на RemoteViews (Compose
 | onboarded | показан ли онбординг первого запуска (v0.5.3) |
 | scan_count | счётчик пользовательских проверок на главной — для триггера блока отзыва (v0.5.4) |
 | review_dismissed | скрыт ли блок отзыва навсегда после клика по RuStore/GitHub (v0.5.4) |
+| log_invite_dismissed | скрыта ли плашка «Помогите проекту / Отправить лог» на карточке вердикта (v0.6.2) |
+| (лог проверок) | записи «Истории» хранит `object CheckLog` (JSON, 30 дней); в v0.6.2 запись += скорость/пинг (`tk/rk/tp/rp`) |
 
 `last_verdict` / `last_check_ts` пишут все три пути проверки: ручная
 (runScan), фоновая (CheckWorker) и виджет (WidgetScanWorker). `scan_count`
@@ -174,6 +227,7 @@ WhiteListCheck/
 ├── .github/workflows/build.yml
 ├── app/
 │   ├── build.gradle.kts
+│   ├── proguard-rules.pro               # правила R8 (minify, v0.6.1)
 │   └── src/main/
 │       ├── AndroidManifest.xml
 │       ├── java/ru/netstatus/app/MainActivity.kt   # ВЕСЬ код
@@ -190,7 +244,9 @@ WhiteListCheck/
 │           ├── drawable/widget_logo_neutral.xml
 │           ├── font/golos_text_*.ttf               # regular/medium/semibold/bold
 │           ├── layout/widget_status.xml
-│           └── xml/widget_info.xml
+│           ├── xml/widget_info.xml
+│           └── xml/file_paths.xml               # FileProvider для выгрузки CSV (v0.6.0)
+├── fastlane/metadata/android/{ru-RU,en-US}/     # описания + changelogs/<vc>.txt для F-Droid
 ├── docs/badges/                     # картинки для README (кнопки, виджет)
 ├── build.gradle.kts
 ├── settings.gradle.kts
@@ -224,12 +280,15 @@ WhiteListCheck/
   фон #4E342E, заливка #6D4C41, контуры #FFCCBC, viewport 220.
   Без узнаваемого персонажа (авторские права). Для магазинов есть
   растровая icon_512.png из тех же координат.
-- **app/build.gradle.kts** — versionCode/versionName; зависимости
+- **app/build.gradle.kts** — versionCode/versionName; compileSdk 36,
+  targetSdk 36, minSdk 26 (с ветки `sdk36`, v0.6.0); зависимости
   (Compose BOM, activity-compose, material3, coroutines,
   work-runtime-ktx); signingConfig "release", читающий
   keystore.properties из корня (файл создаётся только в CI из секретов);
-  applicationId ru.netstatus.app; buildTypes.release: minify выкл.,
-  debuggable выкл.
+  applicationId ru.netstatus.app; buildTypes.release: **minify ВКЛ**
+  (`isMinifyEnabled = true` + `isShrinkResources = true` +
+  `proguard-rules.pro`, с v0.6.1 — APK меньше, сборка F-Droid остаётся
+  воспроизводимой), debuggable выкл.
 - **gradle.properties** — android.useAndroidX=true, jvmargs, code style.
 - **settings.gradle.kts** — rootProject.name = "netstatus"
   (внутреннее имя, наружу не видно).
@@ -244,9 +303,15 @@ WhiteListCheck/
 2. Списки берутся из ProbeStore (пользовательские) или встроенные;
    если задан REMOTE_CONFIG_URL — попытка скачать свежие (не критично).
 3. Параллельные HEAD-запросы ко всем сайтам трёх групп.
-4. Подсчёт «большинства живых» в каждой группе → вердикт → цветная
-   карточка; вердикт и время пишутся в prefs, виджет перерисовывается.
-5. Фон: вердикт сравнивается с прошлым; отличие → push-уведомление.
+4. Подсчёт «большинства живых» в каждой группе → базовый вердикт.
+   Затем сигналы троттлинга (v0.6.2): при ручной проверке/виджете —
+   замер скорости вне списка (`applySpeedSignal`), всегда — асимметрия
+   пинга (`applyLatencySignal`); если вне списка near-zero при здоровом
+   эталоне → вердикт `THROTTLED` «скорость ограничена». Цветная карточка;
+   вердикт, время, скорость/пинг пишутся в prefs и лог, виджет
+   перерисовывается.
+5. Фон: `applyLatencySignal` (пинг) + `Hysteresis.settle` (антифлап);
+   вердикт сравнивается с прошлым; отличие → push-уведомление.
 6. Возврат в приложение: если снаружи была более свежая проверка
    с другим вердиктом — экран сам перепроверяет сеть.
 
