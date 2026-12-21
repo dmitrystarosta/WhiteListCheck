@@ -1826,10 +1826,11 @@ fun verdictLabel(v: Verdict): String = when (v) {
 // Полоса в человеческий вид: «0,1 Мбит/с» / «450 кбит/с» / «—» (нет замера).
 fun speedHuman(kbits: Long): String = when {
     kbits < 0 -> "—"
+    // \u00A0 — неразрывный пробел: число и единица никогда не разрываются переносом.
     kbits >= 1000 -> java.text.DecimalFormat(
         "0.#", java.text.DecimalFormatSymbols(java.util.Locale("ru"))
-    ).format(kbits / 1000.0) + " Мбит/с"
-    else -> "$kbits кбит/с"
+    ).format(kbits / 1000.0) + "\u00A0Мбит/с"
+    else -> "$kbits\u00A0кбит/с"
 }
 
 // Компактная скорость для журнала: только число в Мбит/с с одним знаком, через
@@ -2448,10 +2449,13 @@ fun VerdictCard(state: ScanState) {
     // при NORMAL показывает, что скорость в норме и что замер реально работает,
     // при THROTTLED — асимметрию, ради которой вердикт поднят. Формат:
     // «вне списка B ~X · эталон A ~Y».
-    val speedLine = if (state.speedChecked)
-        "${state.speedTestName} ~${speedHuman(state.speedTestKbits)}  ·  " +
-        "${state.speedRefName} ~${speedHuman(state.speedRefKbits)}"
-    else null
+    // Замеры — каждый на своей строке: длинные имена сайтов (домен, добавленный
+    // вручную, или «Википедия») больше не ломают общую строку с «·» посередине.
+    // Тест (вне списка) сверху, эталон снизу.
+    val speedTestLine = if (state.speedChecked)
+        "${state.speedTestName} ~${speedHuman(state.speedTestKbits)}" else null
+    val speedRefLine = if (state.speedChecked)
+        "${state.speedRefName} ~${speedHuman(state.speedRefKbits)}" else null
     Surface(
         Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -2470,10 +2474,17 @@ fun VerdictCard(state: ScanState) {
                 lineHeight = 26.sp,
                 modifier = Modifier.fillMaxWidth()
             )
-            if (speedLine != null) {
+            if (speedTestLine != null) {
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    speedLine,
+                    speedTestLine,
+                    color = colors.content,
+                    style = MaterialTheme.typography.bodyMedium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    speedRefLine ?: "",
                     color = colors.content,
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
